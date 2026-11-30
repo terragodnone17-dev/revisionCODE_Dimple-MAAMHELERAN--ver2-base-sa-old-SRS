@@ -59,6 +59,39 @@ final class StationData
         return array_column(DB::select('PRAGMA table_info("'.$table.'")'), 'name');
     }
 
+    private function validateAccountEntry(array $row): void
+    {
+        $order = DB::table('Orders')->where('order_id', $row['order_id'] ?? null)->first();
+        abort_unless($order && $order->customer_id && $order->customer_id === ($row['customer_id'] ?? null),
+            422, 'Select an order for this customer.');
+        $debit = $row['debit_amount'] ?? 0;
+        $credit = $row['credit_amount'] ?? 0;
+        abort_unless(is_int($debit) && is_int($credit) && $debit >= 0 && $credit >= 0, 422, 'Invalid account amount.');
+        $ledger = DB::table('Customer_Account_Ledger')->where('customer_id', $order->customer_id);
+        $orderEntries = $ledger->clone()->where('order_id', $order->order_id);
+        $balance = (int) $orderEntries->sum('debit_amount') - (int) $orderEntries->sum('credit_amount');
+        $type = $row['entry_type'] ?? null;
+        if ($type === 'charge') {
+            $customer = DB::table('Customers')->where('customer_id', $order->customer_id)->first();
+            abort_unless($order->payment_status === 'on_account' && $customer?->is_active && $customer->credit_limit > 0
+                && $debit > 0 && $debit === $order->total_amount && $credit === 0 && !$orderEntries->exists(),
+                422, 'An approved customer and a matching order charge are required.');
+            $outstanding = (int) $ledger->sum('debit_amount') - (int) $ledger->sum('credit_amount');
+            abort_if($outstanding + $debit > $customer->credit_limit && !DB::table('Audit_Logs')
+                ->where('action_type', 'CREDIT_LIMIT_OVERRIDE')->where('entity_name', 'Orders')
+                ->where('record_id', $order->order_number)->whereRaw('length(trim(reason)) > 0')->exists(),
+                422, 'Enter a reason to override the credit limit.');
+            return;
+        }
+        abort_unless($debit === 0 && $credit > 0 && $credit <= $balance, 422, 'The credit exceeds the outstanding charge.');
+        if ($type === 'cash_collection') {
+            abort_unless($order->payment_status === 'on_account', 422, 'The order is ineligible for collection.');
+            return;
+        }
+        abort_unless($type === 'adjustment' && $order->payment_status === 'voided' && $credit === $balance
+            && is_string($row['notes'] ?? null) && trim($row['notes']) !== '', 422, 'Document the cancelled order reversal.');
+    }
+
     public function apply(array $change, int $adminId): void
     {
         $table = $change['table'] ?? '';
@@ -68,16 +101,17 @@ final class StationData
         $row = $change['row'] ?? [];
         abort_unless(is_array($row) && !array_diff(array_keys($row), $this->columns($table)), 422, 'Invalid record fields.');
         abort_if($table === 'Audit_Logs' && $action !== 'insert', 422, 'Audit entries are read-only.');
-        abort_if(in_array($table, ['Products', 'Customers', 'Orders', 'Order_Items', 'Payments', 'Inventory_Movements', 'Container_Ledger'], true)
+        abort_if(in_array($table, ['Products', 'Customers', 'Orders', 'Order_Items', 'Payments', 'Inventory_Movements', 'Container_Ledger', 'Cash_Closings', 'Cash_Refunds'], true)
             && $action === 'delete', 422, 'This record must be retained for station history.');
-        abort_if($table === 'Customer_Account_Ledger', 422, 'Customer credit workflows are disabled.');
+        abort_if($table === 'Customer_Account_Ledger' && $action !== 'insert', 422, 'Account history must be retained.');
         abort_if($table === 'Payments' && $action !== 'insert', 422, 'Record a cash correction instead of changing a payment.');
-        abort_if($table === 'Customers' && array_key_exists('credit_limit', $row),
-            422, 'Credit limits are disabled.');
+        if ($table === 'Customers' && array_key_exists('credit_limit', $row)) {
+            abort_unless(is_int($row['credit_limit']) && $row['credit_limit'] >= 0, 422, 'Enter a valid credit limit.');
+        }
 
         $query = DB::table($table);
         if ($table === 'Products') {
-            foreach (['unit_price', 'minimum_stock'] as $field) {
+            foreach (['unit_price', 'minimum_stock', 'container_deposit'] as $field) {
                 if (array_key_exists($field, $row)) {
                     abort_unless(is_int($row[$field]) && $row[$field] >= 0, 422, 'Price and minimum stock must be non-negative.');
                 }
@@ -89,13 +123,18 @@ final class StationData
                 $row['admin_id'] = $adminId;
             }
             if ($table === 'Orders') {
-                abort_unless(($row['payment_status'] ?? null) === 'paid_cash' ||
+                abort_unless(($row['payment_status'] ?? null) === 'paid_cash' || ($row['payment_status'] ?? null) === 'on_account' ||
                     (($row['payment_status'] ?? null) === 'unpaid_pending_cod' && ($row['order_type'] ?? null) === 'Delivery'),
-                    422, 'Use cash or delivery COD for new orders.');
+                    422, 'Select a valid settlement method.');
             }
             if ($table === 'Payments') {
-                abort_if(in_array($row['transaction_type'] ?? null, ['account_collection', 'container_deposit'], true),
-                    422, 'Credit collections and unverified deposits are disabled.');
+                abort_if(in_array($row['transaction_type'] ?? null, ['container_deposit'], true),
+                    422, 'Unverified standalone deposits are disabled.');
+                if (($row['transaction_type'] ?? null) === 'account_collection') {
+                    $order = DB::table('Orders')->where('order_id', $row['order_id'] ?? null)->first();
+                    abort_unless($order?->payment_status === 'on_account' && $order->customer_id === ($row['customer_id'] ?? null)
+                        && ($row['amount'] ?? 0) > 0, 422, 'Link the collection to an approved account order.');
+                }
                 $amount = $row['amount'] ?? null;
                 $tendered = $row['cash_tendered'] ?? null;
                 $changeDue = $row['change_due'] ?? 0;
@@ -106,10 +145,20 @@ final class StationData
             if ($table === 'Order_Items') {
                 abort_unless(is_int($row['quantity'] ?? null) && $row['quantity'] > 0,
                     422, 'Order quantity must be a positive whole number.');
+                abort_unless(DB::table('Products')->where('product_id', $row['product_id'] ?? 0)->where('is_active', 1)->exists(), 422, 'Select an active product.');
                 $price = $row['unit_price_at_sale'] ?? null;
                 abort_unless(is_int($price) && $price >= 0 && ($row['line_total'] ?? null) === $price * $row['quantity'],
                     422, 'The order line price or total is invalid.');
-                abort_if(($row['swap_type'] ?? null) === 'borrow_deposit', 422, 'New container deposits are disabled.');
+                $deposit = $row['deposit_amount'] ?? 0;
+                if (($row['swap_type'] ?? null) === 'borrow_deposit') {
+                    $product = DB::table('Products')->where('product_id', $row['product_id'])->first();
+                    $order = DB::table('Orders')->where('order_id', $row['order_id'] ?? null)->first();
+                    abort_unless($product->category === 'Refill' && $product->container_deposit > 0 && $order?->customer_id
+                        && $order->payment_status === 'paid_cash' && $deposit === $product->container_deposit * $row['quantity'],
+                        422, 'A named customer and the configured cash deposit are required.');
+                } else {
+                    abort_unless($deposit === 0, 422, 'Only borrowed containers can carry a deposit.');
+                }
             }
             if ($table === 'Inventory_Movements') {
                 $productId = $row['product_id'] ?? null;
@@ -146,6 +195,9 @@ final class StationData
                 $row['adjusted_qty'] = $delta;
                 $row['new_qty'] = $stock + $delta;
             }
+            if ($table === 'Customer_Account_Ledger') {
+                $this->validateAccountEntry($row);
+            }
             $query->insert($row);
             return;
         }
@@ -160,6 +212,17 @@ final class StationData
             $query->delete();
         } else {
             abort_if(isset($row[$key]), 422, 'Record IDs cannot be changed.');
+            if ($table === 'Orders') {
+                $prior = $query->first();
+                abort_unless($prior && !in_array($prior->order_status, ['cancelled', 'voided'], true), 422, 'Order is closed.');
+                if ($prior->order_status === 'completed') {
+                    abort_unless(($row['order_status'] ?? null) === 'voided', 422, 'Reverse a completed order to correct it.');
+                }
+                abort_unless(!array_diff(array_keys($row), ['order_status', 'payment_status', 'notes']),
+                    422, 'The recorded order amounts and customer are locked.');
+            }
+            abort_if(in_array($table, ['Order_Items', 'Inventory_Movements', 'Container_Ledger', 'Cash_Refunds'], true),
+                422, 'Record an auditable adjustment instead of editing transaction history.');
             $query->update($row);
         }
     }

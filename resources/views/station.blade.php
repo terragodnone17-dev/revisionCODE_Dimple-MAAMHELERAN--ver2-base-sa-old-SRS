@@ -509,6 +509,7 @@
                   </div>
                 </div>
                 <div id="stat-cod-due" class="stat-value">₱0.00</div>
+                <div>Customer receivables <strong id="stat-receivables">₱0.00</strong></div>
                 <div class="stat-desc">Active rider delivery trips</div>
               </div>
             </div>
@@ -890,6 +891,7 @@
                     </div>
 
                     <!-- Cash Tender Fields -->
+                    <div class="form-group"><label><input id="pos-on-account" type="checkbox"> Charge approved customer account</label></div>
                     <div id="pos-cash-tender-group">
                       <div class="form-row">
                         <div class="form-group" style="margin-bottom: 6px">
@@ -1097,6 +1099,7 @@
               </div>
               <div class="table-responsive">
                 <table class="data-table">
+                  <caption style="text-align: left; padding: 8px;"><label for="customer-search">Search customers</label> <input id="customer-search" type="search" class="form-input" /></caption>
                   <thead>
                     <tr>
                       <th>Name</th>
@@ -1699,7 +1702,8 @@
                 <div>
                   <label class="form-label">Report Type</label>
                   <select id="report-type-select" class="form-select">
-                    <option value="sales_summary">
+                    <option value="receivables">Customer Receivables and Statements</option>
+                    <option value="sales_summary" selected>
                       Sales Summary Report (Daily / Weekly / Monthly)
                     </option>
                     <option value="product_sales">
@@ -2253,6 +2257,8 @@
                 />
               </div>
               <div class="form-group">
+                <label class="form-label" for="prod-deposit">Refundable refill container deposit per unit (PHP)</label>
+                <input class="form-input" id="prod-deposit" type="number" min="0" step="0.01" required value="0" />
                 <label class="form-label" for="prod-min-stock"
                   >Minimum Stock Threshold</label
                 >
@@ -2393,6 +2399,8 @@
                 />
               </div>
               <div class="form-group">
+                <label class="form-label" for="cust-credit-limit">Credit limit in PHP (0 disables new credit)</label>
+                <input class="form-input" id="cust-credit-limit" type="number" min="0" step="0.01" required value="0" />
                 <label class="form-label" for="cust-active">Status</label>
                 <select id="cust-active" class="form-select">
                   <option value="1">Active</option>

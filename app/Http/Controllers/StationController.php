@@ -101,6 +101,7 @@ final class StationController
         try {
             return DB::transaction(function () use ($input, $admin) {
                 abort_if($this->data->snapshot()['revision'] !== $input['revision'], 409, 'Station data changed. Reopen the form and try again.');
+                $accountOrders = [];
                 foreach ($input['changes'] as $change) {
                     if (($change['table'] ?? null) === 'Orders' && ($change['action'] ?? null) === 'update'
                         && in_array($change['row']['order_status'] ?? null, ['cancelled', 'voided'], true)) {
@@ -119,6 +120,24 @@ final class StationController
                             422, 'Record a reason for the order cancellation or completed-order reversal.');
                     }
                     $this->data->apply($change, (int) $admin->admin_id);
+                    $row = $change['row'] ?? [];
+                    if (($change['table'] === 'Orders' && ($row['payment_status'] ?? null) === 'on_account')
+                        || in_array($change['table'], ['Customer_Account_Ledger', 'Payments'], true)) {
+                        if (!empty($row['order_id'])) {
+                            $accountOrders[$row['order_id']] = true;
+                        }
+                    }
+                }
+                foreach (array_keys($accountOrders) as $orderId) {
+                    $order = DB::table('Orders')->where('order_id', $orderId)->first();
+                    $ledger = DB::table('Customer_Account_Ledger')->where('order_id', $orderId);
+                    if ($order?->payment_status === 'on_account') {
+                        abort_unless($ledger->clone()->where('entry_type', 'charge')->sum('debit_amount') === $order->total_amount,
+                            422, 'Save the full account charge with the order.');
+                    }
+                    $collections = $ledger->clone()->where('entry_type', 'cash_collection')->sum('credit_amount');
+                    $cash = DB::table('Payments')->where('order_id', $orderId)->where('transaction_type', 'account_collection')->sum('amount');
+                    abort_unless($collections === $cash, 422, 'Save the account collection and its cash receipt together.');
                 }
                 return $this->data->snapshot();
             }, 3);
@@ -197,7 +216,8 @@ final class StationController
                             $record['order_status'] = strtolower($record['order_status'] ?? '');
                             $record['payment_status'] = match ($record['payment_status'] ?? null) {
                                 'Paid' => 'paid_cash',
-                                'On-Account', 'Pending COD' => 'unpaid_pending_cod',
+                                'On-Account' => 'on_account',
+                                'Pending COD' => 'unpaid_pending_cod',
                                 default => $record['payment_status'] ?? null,
                             };
                             if ($record['order_status'] === 'cancelled') {

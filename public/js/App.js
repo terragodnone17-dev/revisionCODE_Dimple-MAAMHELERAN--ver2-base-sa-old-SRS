@@ -199,6 +199,14 @@ class WRSMSApp {
   // =========================================================================
   // 1. DASHBOARD CONTROLLER (FR-DASH)
   // =========================================================================
+  async depositTotalsByOrder() {
+    const totals = new Map();
+    for (const item of await window.wrsmsDB.getAll("Order_Items")) {
+      if (item.deposit_amount > 0) totals.set(item.order_id, (totals.get(item.order_id) ?? 0) + item.deposit_amount);
+    }
+    return totals;
+  }
+
   async renderDashboard(range = "today") {
     const orders = await window.wrsmsDB.getAll("Orders");
     const customers = await window.wrsmsDB.getAll("Customers");
@@ -211,7 +219,7 @@ class WRSMSApp {
     let filteredOrders = orders;
     if (range === "today") {
       filteredOrders = orders.filter(
-        (o) => o.created_at && o.created_at.startsWith(todayStr),
+        (o) => o.created_at && DateTimeUtil.toDateOnlyStr(o.created_at) === todayStr,
       );
       document.getElementById("stat-sales-period").textContent = "For Today";
     } else if (range === "week") {
@@ -228,6 +236,10 @@ class WRSMSApp {
       document.getElementById("stat-sales-period").textContent = "Last 30 Days";
     }
 
+    const ledger = await window.wrsmsDB.getAll("Customer_Account_Ledger");
+    document.getElementById("stat-receivables").textContent = Currency.formatPHP(this.accountBalance(ledger));
+
+    const depositsByOrder = await this.depositTotalsByOrder();
     // Total Completed Sales
     let totalSalesCentavos = 0;
     let completedCount = 0;
@@ -238,7 +250,7 @@ class WRSMSApp {
 
     for (const o of filteredOrders) {
       if (o.order_status === "completed") {
-        totalSalesCentavos += Number(o.total_amount) || 0;
+        totalSalesCentavos += o.total_amount - (depositsByOrder.get(o.order_id) ?? 0);
         completedCount++;
       } else if (o.order_status === "pending") pendingCount++;
       else if (o.order_status === "preparing") preparingCount++;
@@ -271,7 +283,7 @@ class WRSMSApp {
           .map((to) => orders.find((o) => o.order_id === to.order_id))
           .filter(Boolean);
         for (const o of myOrders) {
-          if (o.payment_status !== "paid_cash") {
+          if (o.payment_status === "unpaid_pending_cod") {
             codDue += Number(o.total_amount) || 0;
           }
         }
@@ -506,7 +518,7 @@ class WRSMSApp {
         quantity: 1,
         swap_type: defaultSwap,
         deposit_per_unit:
-          prod.category === "Refill" ? Currency.toCentavos(100.0) : 0,
+          prod.category === "Refill" ? prod.container_deposit : 0,
       });
     }
     this.renderCart();
@@ -573,7 +585,8 @@ class WRSMSApp {
                 ? `
               <select class="form-select" style="font-size: 11.5px; padding: 3px 6px; width: auto;" onchange="window.wrsmsApp.updateCartSwapType(${item.product_id}, this.value)">
                 <option value="swap_1to1" ${item.swap_type === "swap_1to1" ? "selected" : ""}>1-to-1 Swap (₱0)</option>
-                <option value="new_purchase" ${item.swap_type === "new_purchase" ? "selected" : ""}>Bought New Bottle</option>
+                <option value="purchase_new" ${item.swap_type === "purchase_new" ? "selected" : ""}>Bought New Bottle</option>
+                ${item.deposit_per_unit > 0 ? `<option value="borrow_deposit" ${item.swap_type === "borrow_deposit" ? "selected" : ""}>Borrow with Cash Deposit</option>` : ""}
               </select>
             `
                 : `<span style="font-size: 11px; color: var(--text-muted);">${item.unit}</span>`
@@ -650,6 +663,10 @@ class WRSMSApp {
     const tenderedPesos = Number(tenderedInput.value) || 0;
     const tenderedCentavos = Currency.toCentavos(tenderedPesos);
 
+    if (document.getElementById("pos-on-account").checked) {
+      changeOutput.value = "On account";
+      return;
+    }
     if (this.cartPaymentMode === "cod") {
       changeOutput.value = "Pay on delivery";
       changeOutput.style.color = "#b45309";
@@ -674,7 +691,7 @@ class WRSMSApp {
     }
 
     const cart = this.cart.map(item => ({ ...item }));
-    const paymentMode = this.cartPaymentMode;
+    const paymentMode = document.getElementById("pos-on-account").checked ? "credit" : this.cartPaymentMode;
     const discount = this.cartDiscount;
     const discountReason = this.cartDiscountReason;
     const tenderedCentavos = Currency.toCentavos(Number(document.getElementById("pos-cash-tendered").value));
@@ -699,7 +716,7 @@ class WRSMSApp {
       return;
     }
 
-    if (orderType === "Walk-In" && this.cartPaymentMode === "cod") {
+    if (orderType === "Walk-In" && paymentMode === "cod") {
       this.showToast(
         "Walk-In Counter orders cannot use COD (Cash on Delivery). Physical cash is required.",
         "danger",
@@ -722,7 +739,22 @@ class WRSMSApp {
 
     if (!Number.isSafeInteger(totalAmountCentavos)) throw new Error("The order total is too large.");
 
-    if (paymentMode === "cod") {
+    if (depositsCentavos && (!customerId || paymentMode !== "cash")) {
+      throw new Error("Select a named customer and pay at the counter to record a refundable deposit.");
+    }
+    let overrideReason = "";
+    if (paymentMode === "credit") {
+      const customer = customerId && await window.wrsmsDB.getById("Customers", customerId);
+      if (!customer?.is_active || customer.credit_limit <= 0 || totalAmountCentavos <= 0) {
+        throw new Error("Select an approved customer with a positive credit limit and a positive charge.");
+      }
+      const ledger = await window.wrsmsDB.getAll("Customer_Account_Ledger");
+      const balance = this.accountBalance(ledger.filter(entry => entry.customer_id === customerId));
+      if (balance + totalAmountCentavos > customer.credit_limit) {
+        overrideReason = window.prompt("Credit limit exceeded. Enter a reason to approve this order.")?.trim();
+        if (!overrideReason) return;
+      }
+    } else if (paymentMode === "cod") {
       if (orderType !== "Delivery" || !customerId) throw new Error("COD requires delivery and an active customer.");
     } else {
       // Physical Cash Sale Validation (FR-ORD-04) - same for Walk-In Counter and Delivery
@@ -742,7 +774,8 @@ class WRSMSApp {
       if (customerId && !(await db.getById("Customers", customerId))?.is_active) {
         throw new Error("Select an active customer.");
       }
-      const paymentStatus = paymentMode === "cod" ? "unpaid_pending_cod" : "paid_cash";
+      const paymentStatus = { cod: "unpaid_pending_cod", credit: "on_account", cash: "paid_cash" }[paymentMode];
+      if (overrideReason) await db.logAudit("CREDIT_LIMIT_OVERRIDE", "Orders", orderNumber, overrideReason, "", { totalAmountCentavos });
 
       if (discount > 0) {
         if (!discountReason.trim()) throw new Error("A discount reason is required.");
@@ -831,6 +864,13 @@ class WRSMSApp {
           reference_note: `Physical cash collected at counter for ${orderNumber} (${orderType})`,
         });
       }
+      if (paymentMode === "credit") {
+        await db.insert("Customer_Account_Ledger", {
+          customer_id: customerId, order_id: orderRecord.order_id, entry_type: "charge",
+          debit_amount: totalAmountCentavos, credit_amount: 0, entry_date: DateTimeUtil.nowISO(),
+          notes: "Approved on-account sale",
+        });
+      }
       return orderRecord;
     });
     const orderNumber = orderRecord.order_number;
@@ -844,6 +884,8 @@ class WRSMSApp {
     this.cart = [];
     this.cartDiscount = 0;
     this.cartDiscountReason = "";
+    document.getElementById("pos-on-account").checked = false;
+    document.getElementById("pos-on-account").dispatchEvent(new Event("change"));
     document.getElementById("pos-delivery-fee").value = "";
     document.getElementById("pos-cash-tendered").value = "";
     document.getElementById("pos-change-due").value = "₱0.00";
@@ -967,7 +1009,7 @@ class WRSMSApp {
         <div class="receipt-divider"></div>
         <div class="receipt-row">
           <span>Payment Mode:</span>
-          <strong>${order.payment_status === "paid_cash" ? "Physical Cash" : "COD - Cash on Delivery"}</strong>
+          <strong>${({ paid_cash: "Physical Cash", on_account: "On Account", unpaid_pending_cod: "COD - Cash on Delivery", voided: "Voided", refunded: "Refunded" })[order.payment_status]}</strong>
         </div>
         ${
           payment
@@ -1061,6 +1103,7 @@ class WRSMSApp {
           <td>
             <div style="display: flex; gap: 6px;">
               <button class="btn btn-secondary btn-sm" onclick="window.wrsmsApp.showReceiptModal(${o.order_id})">Receipt</button>
+              ${["pending", "preparing"].includes(o.order_status) ? `<button class="btn btn-secondary btn-sm" onclick="window.wrsmsApp.editOrderNotes(${o.order_id})">Edit Notes</button>` : ""}
               ${
                 canCancel
                   ? `
@@ -1085,6 +1128,21 @@ class WRSMSApp {
   }
 
   // Cancel Order with Mandatory Reason & Reversal (FR-ORD-08)
+  async editOrderNotes(orderId) {
+    const db = window.wrsmsDB;
+    const order = await db.getById("Orders", orderId);
+    if (!order || !["pending", "preparing"].includes(order.order_status)) return;
+    const notes = window.prompt("Edit order notes", order.notes || "");
+    if (notes === null) return;
+    try {
+      await db.update("Orders", orderId, { notes: notes.trim() });
+      await this.renderOrdersTable();
+      this.showToast("Order notes saved.", "success");
+    } catch (error) {
+      this.showToast(error.message, "danger");
+    }
+  }
+
   promptCancelOrder(orderId, reversing) {
     this.openConfirmation(
       reversing ? "Void / Reverse Completed Order" : "Cancel Order",
@@ -1103,6 +1161,15 @@ class WRSMSApp {
             payment_status: "voided",
             notes: [original.notes, (reversing ? "Voided: " : "Cancelled: ") + reason].filter(Boolean).join(" | "),
           });
+
+          const entries = (await db.getAll("Customer_Account_Ledger")).filter(entry => entry.order_id === orderId);
+          const outstanding = this.accountBalance(entries);
+          if (outstanding > 0) {
+            await db.insert("Customer_Account_Ledger", {
+              customer_id: original.customer_id, order_id: orderId, entry_type: "adjustment",
+              debit_amount: 0, credit_amount: outstanding, entry_date: now, notes: reason,
+            });
+          }
 
           const stock = await db.getAll("Inventory_Movements");
           for (const movement of stock.filter(row => row.related_order_id === orderId && row.movement_type === "sale_deduction")) {
@@ -1247,7 +1314,8 @@ class WRSMSApp {
       document.getElementById("prod-price").value = Currency.toPesos(
         p.unit_price,
       );
-      document.getElementById("prod-min-stock").value = p.minimum_stock || 10;
+      document.getElementById("prod-deposit").value = Currency.toPesos(p.container_deposit);
+      document.getElementById("prod-min-stock").value = p.minimum_stock;
       document.getElementById("prod-tracks-stock").value = p.tracks_stock
         ? "1"
         : "0";
@@ -1263,6 +1331,9 @@ class WRSMSApp {
     const unit = document.getElementById("prod-unit").value.trim();
     const priceInput = document.getElementById("prod-price");
     const pricePesos = Number(priceInput.value);
+    const depositInput = document.getElementById("prod-deposit");
+    const deposit = Currency.toCentavos(depositInput.value);
+    if (!depositInput.checkValidity() || !Number.isSafeInteger(deposit)) throw new Error("Enter a valid container deposit.");
     const minStock =
       Number(document.getElementById("prod-min-stock").value) || 0;
     const tracksStock = Number(
@@ -1290,6 +1361,7 @@ class WRSMSApp {
         category,
         unit,
         unit_price: priceCentavos,
+        container_deposit: deposit,
         minimum_stock: minStock,
         tracks_stock: tracksStock,
         is_active: isActive,
@@ -1311,6 +1383,7 @@ class WRSMSApp {
         category,
         unit,
         unit_price: priceCentavos,
+        container_deposit: deposit,
         minimum_stock: minStock,
         tracks_stock: tracksStock,
         is_active: isActive,
@@ -1360,9 +1433,13 @@ class WRSMSApp {
   async renderCustomersTable() {
     const customers = await window.wrsmsDB.getAll("Customers");
     const tbody = document.getElementById("customers-table-body");
+    const search = document.getElementById("customer-search").value.trim().toLowerCase();
+    const ledger = await window.wrsmsDB.getAll("Customer_Account_Ledger");
 
     let html = "";
     for (const c of customers) {
+      if (search && ![c.full_name, c.phone, c.address, c.landmark].some(field => field?.toLowerCase().includes(search))) continue;
+      const balance = this.accountBalance(ledger.filter(entry => entry.customer_id === c.customer_id));
       const heldContainers = await window.wrsmsDB.getCustomerContainerBalance(
         c.customer_id,
       );
@@ -1377,6 +1454,7 @@ class WRSMSApp {
           <td><span class="badge ${heldContainers > 0 ? "badge-warning" : "badge-neutral"}">${heldContainers} unit(s)</span></td>
           <td>
             <div style="display: flex; gap: 6px;">
+              ${balance > 0 ? `<button class="btn btn-secondary btn-sm" onclick="window.wrsmsApp.collectAccountCash(${c.customer_id})">Collect ${Currency.formatPHP(balance)}</button>` : ""}
               <button class="btn btn-secondary btn-sm" onclick="window.wrsmsApp.editCustomerModal(${c.customer_id})">Edit</button>
               ${c.is_active ? `<button class="btn btn-danger btn-sm" onclick="window.wrsmsApp.deactivateCustomer(${c.customer_id})">Deactivate</button>` : ""}
             </div>
@@ -1387,6 +1465,50 @@ class WRSMSApp {
     tbody.innerHTML =
       html ||
       '<tr><td colspan="7" style="text-align: center; color: var(--text-muted);">No customer profiles registered.</td></tr>';
+  }
+
+  accountBalance(entries) {
+    return entries.reduce((sum, entry) => sum + entry.debit_amount - entry.credit_amount, 0);
+  }
+
+  async collectAccountCash(customerId) {
+    const raw = window.prompt("Enter the physical cash received in PHP. Collections apply to the oldest outstanding charges first.");
+    if (raw === null) return;
+    const amount = Currency.toCentavos(raw);
+    if (!/^d+(.d{1,2})?$/.test(raw.trim()) || !Number.isSafeInteger(amount) || amount <= 0) {
+      this.showToast("Enter a positive cash amount with up to two decimal places.", "danger");
+      return;
+    }
+    try {
+      await window.wrsmsDB.transaction(async db => {
+        const ledger = (await db.getAll("Customer_Account_Ledger")).filter(entry => entry.customer_id === customerId);
+        if (amount > this.accountBalance(ledger)) throw new Error("Collection exceeds the customer balance.");
+        let remaining = amount;
+        const now = DateTimeUtil.nowISO();
+        const balances = new Map();
+        for (const entry of ledger) {
+          balances.set(entry.order_id, (balances.get(entry.order_id) ?? 0) + entry.debit_amount - entry.credit_amount);
+        }
+        for (const [orderId, balance] of balances) {
+          if (!remaining) break;
+          if (!orderId || balance <= 0) continue;
+          const applied = Math.min(balance, remaining);
+          await db.insert("Customer_Account_Ledger", { customer_id: customerId, order_id: orderId,
+            entry_type: "cash_collection", debit_amount: 0, credit_amount: applied,
+            entry_date: now, notes: "Physical cash collected at the counter" });
+          await db.insert("Payments", { customer_id: customerId, order_id: orderId,
+            transaction_type: "account_collection", amount: applied, cash_tendered: applied,
+            change_due: 0, received_at: now, reference_note: "Customer account cash collection" });
+          remaining -= applied;
+        }
+        if (remaining) throw new Error("The balance could not be allocated to outstanding orders.");
+      });
+      this.showToast("Cash collection recorded.", "success");
+      await this.renderCustomersTable();
+      await this.renderDashboard();
+    } catch (error) {
+      this.showToast(error.message, "danger");
+    }
   }
 
   async editCustomerModal(customerId) {
@@ -1403,12 +1525,16 @@ class WRSMSApp {
     document.getElementById("cust-landmark").value = c.landmark || "";
     const held = await window.wrsmsDB.getCustomerContainerBalance(c.customer_id);
     document.getElementById("cust-containers-held").value = held;
+    document.getElementById("cust-credit-limit").value = (c.credit_limit / 100).toFixed(2);
     document.getElementById("cust-active").value = c.is_active ? "1" : "0";
     this.openModal("modal-customer");
   }
 
   async saveCustomer() {
     const id = document.getElementById("cust-id").value;
+    const limitInput = document.getElementById("cust-credit-limit");
+    const creditLimit = Currency.toCentavos(limitInput.value);
+    if (!limitInput.checkValidity() || !Number.isSafeInteger(creditLimit)) throw new Error("Enter a valid credit limit.");
     const fullName = document.getElementById("cust-name").value.trim();
     const phone = document.getElementById("cust-phone").value.trim();
     const type = document.getElementById("cust-type").value;
@@ -1436,6 +1562,7 @@ class WRSMSApp {
         full_name: fullName,
         phone,
         customer_type: type,
+        credit_limit: creditLimit,
         address,
         landmark,
         is_active: isActive,
@@ -1447,6 +1574,7 @@ class WRSMSApp {
         full_name: fullName,
         phone,
         customer_type: type,
+        credit_limit: creditLimit,
         address,
         landmark,
         is_active: isActive,
@@ -1849,7 +1977,7 @@ class WRSMSApp {
         let liveExpectedCod = 0;
         let paidCount = 0;
         for (const o of myOrders) {
-          if (o.payment_status === "paid_cash") {
+          if (o.payment_status !== "unpaid_pending_cod") {
             paidCount++;
           } else {
             liveExpectedCod += o.total_amount || 0;
@@ -1863,7 +1991,7 @@ class WRSMSApp {
             : liveExpectedCod;
 
         const codDisplay = isAllPaid
-          ? `<strong style="color: var(--success);">${Currency.formatPHP(0)}</strong> <span class="badge badge-success" style="font-size: 10px; margin-left: 2px;">All Paid</span>`
+          ? `<strong style="color: var(--success);">${Currency.formatPHP(0)}</strong> <span class="badge badge-success" style="font-size: 10px; margin-left: 2px;">No COD Due</span>`
           : paidCount > 0
             ? `<strong>${Currency.formatPHP(codDue)}</strong> <span class="badge badge-warning" style="font-size: 10px; margin-left: 2px;">${paidCount}/${myOrders.length} Paid</span>`
             : `<strong>${Currency.formatPHP(codDue)}</strong>`;
@@ -2073,9 +2201,11 @@ class WRSMSApp {
               phone = c.phone ? ` &bull; 📞 ${c.phone}` : "";
             }
           }
-          const isPaid = o.payment_status === "paid_cash";
+          const isPaid = o.payment_status !== "unpaid_pending_cod";
           const codDue = isPaid ? 0 : o.total_amount;
-          const statusBadge = isPaid
+          const statusBadge = o.payment_status === "on_account"
+            ? '<span class="badge badge-neutral">On Account</span>'
+            : isPaid
             ? '<span class="badge badge-success" style="font-size: 10.5px; padding: 2px 6px;">Paid</span>'
             : '<span class="badge badge-warning" style="font-size: 10.5px; padding: 2px 6px;">Unpaid (COD Due)</span>';
 
@@ -2087,7 +2217,7 @@ class WRSMSApp {
             </label>
             <div style="text-align: right;">
               <strong>${Currency.formatPHP(o.total_amount)}</strong>
-              ${isPaid ? '<div style="font-size: 11px; color: var(--success);">(Paid - ₱0 COD)</div>' : '<div style="font-size: 11px; color: var(--text-muted);">(COD: ' + Currency.formatPHP(codDue) + ')</div>'}
+              ${isPaid ? '<div style="font-size: 11px; color: var(--success);">(₱0 COD)</div>' : '<div style="font-size: 11px; color: var(--text-muted);">(COD: ' + Currency.formatPHP(codDue) + ')</div>'}
             </div>
           </div>
         `;
@@ -2210,13 +2340,13 @@ class WRSMSApp {
       if (!o) continue;
       const c = customers.find((x) => x.customer_id === o.customer_id);
 
-      const isPaid = o.payment_status === "paid_cash";
+      const isPaid = o.payment_status !== "unpaid_pending_cod";
       const codDue = isPaid ? 0 : o.total_amount;
       if (!isPaid) {
         manifestExpectedCod += codDue;
       }
       const codText = isPaid
-        ? '<span style="color: var(--success); font-weight: bold;">₱0.00 (Paid)</span>'
+        ? '<span style="color: var(--success); font-weight: bold;">₱0.00</span>'
         : `<strong style="color: #dc2626;">${Currency.formatPHP(codDue)}</strong>`;
 
       manifestRows += `
@@ -2279,7 +2409,7 @@ class WRSMSApp {
       const credited = payments
         .filter(row => row.order_id === order.order_id && row.transaction_type === "delivery_cod")
         .reduce((sum, row) => sum + row.amount, 0);
-      const due = order.payment_status === "paid_cash" ? 0 : Math.max(0, order.total_amount - credited);
+      const due = order.payment_status === "unpaid_pending_cod" ? Math.max(0, order.total_amount - credited) : 0;
       entries.push({ link, order, due });
     }
     return entries;
@@ -2385,7 +2515,7 @@ class WRSMSApp {
         });
         await db.update("Orders", order.order_id, {
           order_status: delivered ? "completed" : "preparing",
-          payment_status: delivered && collected >= due ? "paid_cash" : order.payment_status,
+          payment_status: delivered && order.payment_status === "unpaid_pending_cod" && collected >= due ? "paid_cash" : order.payment_status,
         });
         if (collected > 0) {
           await db.insert("Payments", {
@@ -2548,8 +2678,7 @@ class WRSMSApp {
 
     // Keep both sides of a same-day physical refund in the drawer calculation.
     return {
-      payments: payments.filter(payment => !["account_collection", "container_deposit"].includes(payment.transaction_type) &&
-        payment.received_at &&
+      payments: payments.filter(payment => payment.received_at &&
         DateTimeUtil.toDateOnlyStr(payment.received_at) === businessDate &&
         !(payment.transaction_type === "cash_sale" && cancelledOrders.has(Number(payment.order_id)) &&
           !refundedPayments.has(Number(payment.payment_id)) && !refundedOrders.has(Number(payment.order_id))))
@@ -2558,7 +2687,8 @@ class WRSMSApp {
           const embeddedDeposit = Math.min(payment.amount, depositsByOrder.get(payment.order_id) || 0);
           if (!embeddedDeposit) return [payment];
           depositsByOrder.set(payment.order_id, depositsByOrder.get(payment.order_id) - embeddedDeposit);
-          return [{ ...payment, amount: payment.amount - embeddedDeposit }];
+          return [{ ...payment, amount: payment.amount - embeddedDeposit },
+            { ...payment, transaction_type: "container_deposit", amount: embeddedDeposit }];
         }),
       refunds: dayRefunds,
     };
@@ -2573,12 +2703,15 @@ class WRSMSApp {
     let counterCash = 0;
     let riderCod = 0;
     let deposits = 0;
+    let accountCollections = 0;
 
     for (const p of todayPayments) {
       if (p.transaction_type === "cash_sale")
         counterCash += Number(p.amount) || 0;
       else if (p.transaction_type === "delivery_cod")
         riderCod += Number(p.amount) || 0;
+      else if (p.transaction_type === "account_collection")
+        accountCollections += p.amount;
       else if (p.transaction_type === "container_deposit")
         deposits += Number(p.amount) || 0;
     }
@@ -2612,7 +2745,7 @@ class WRSMSApp {
     document.getElementById("cash-reg-cod").textContent =
       Currency.formatPHP(riderCod);
     document.getElementById("cash-reg-collections").textContent =
-      Currency.formatPHP(0);
+      Currency.formatPHP(accountCollections);
     document.getElementById("cash-reg-deposits").textContent =
       Currency.formatPHP(deposits);
     document.getElementById("cash-reg-expenses").textContent =
@@ -2671,8 +2804,7 @@ class WRSMSApp {
         <td>
           <div style="display: flex; gap: 6px;">
             <button class="btn btn-secondary btn-sm" onclick="window.wrsmsApp.printZReading(${c.closing_id})">Print Z-Slip</button>
-            <button class="btn btn-primary btn-sm" onclick="window.wrsmsApp.editClosingModal(${c.closing_id})">Edit</button>
-            <button class="btn btn-danger btn-sm" onclick="window.wrsmsApp.deleteClosing(${c.closing_id})">Delete</button>
+            <button class="btn btn-primary btn-sm" onclick="window.wrsmsApp.editClosingModal(${c.closing_id})">Correct</button>
           </div>
         </td>
       </tr>
@@ -2874,6 +3006,7 @@ class WRSMSApp {
     let counterCash = 0;
     let riderRemit = 0;
     let deposits = 0;
+    let accountCollections = 0;
     let refunds = recordedRefunds
       .reduce((total, refund) => total + refund.amount, 0);
 
@@ -2882,6 +3015,8 @@ class WRSMSApp {
         counterCash += Number(p.amount) || 0;
       else if (p.transaction_type === "delivery_cod")
         riderRemit += Number(p.amount) || 0;
+      else if (p.transaction_type === "account_collection")
+        accountCollections += p.amount;
       else if (p.transaction_type === "container_deposit")
         deposits += Number(p.amount) || 0;
       else if (p.transaction_type === "deposit_refund")
@@ -2944,6 +3079,7 @@ class WRSMSApp {
       floatCentavos +
       counterCash +
       riderRemit +
+      accountCollections +
       deposits -
       refunds -
       drawerExp;
@@ -2953,7 +3089,7 @@ class WRSMSApp {
     document.getElementById("close-disp-cod").textContent =
       Currency.formatPHP(riderRemit);
     document.getElementById("close-disp-colls").textContent =
-      Currency.formatPHP(0);
+      Currency.formatPHP(accountCollections);
     document.getElementById("close-disp-deposits").textContent =
       Currency.formatPHP(deposits);
     document.getElementById("close-disp-refunds").textContent =
@@ -2984,7 +3120,7 @@ class WRSMSApp {
       opening_float: floatCentavos,
       cash_receipts: counterCash,
       accepted_rider_remittance: riderRemit,
-      account_collections: 0,
+      account_collections: accountCollections,
       deposits,
       cash_refunds: refunds,
       drawer_expenses: drawerExp,
@@ -2999,108 +3135,28 @@ class WRSMSApp {
     const businessDate = document.getElementById("close-date").value;
     const closeId = document.getElementById("close-id").value;
 
-    if (closeId) {
-      // Update existing record
-      await window.wrsmsDB.update("Cash_Closings", Number(closeId), {
-        business_date: businessDate,
-        opening_float: calc.opening_float,
-        cash_receipts: calc.cash_receipts,
-        accepted_rider_remittance: calc.accepted_rider_remittance,
-        account_collections: calc.account_collections,
-        deposits: calc.deposits,
-        cash_refunds: calc.cash_refunds,
-        drawer_expenses: calc.drawer_expenses,
-        expected_cash: calc.expected_cash,
-        actual_cash: calc.actual_cash,
-        variance: calc.variance,
-        closed_at: DateTimeUtil.nowISO(),
-      });
-
-      await window.wrsmsDB.logAudit(
-        "CLOSING_UPDATED",
-        "Cash_Closings",
-        businessDate,
-        `Z-Reading daily cash closing updated. Expected: ${Currency.formatPHP(calc.expected_cash)}, Counted: ${Currency.formatPHP(calc.actual_cash)}, Variance: ${Currency.formatPHP(calc.variance)}`,
-      );
-
-      this.showToast(
-        `Daily closing for ${businessDate} updated successfully!`,
-        "success",
-      );
-      this.closeModal("modal-closing");
-      await this.renderCashView();
-      this.printZReading(Number(closeId));
-      return;
-    }
-
-    const closings = await window.wrsmsDB.getAll("Cash_Closings");
-    const existing = closings.find((c) => c.business_date === businessDate);
-
-    if (existing) {
-      const proceed = confirm(
-        `A daily closing already exists for ${businessDate}. Overwriting a finalized closing is logged to the system audit trail (FR-CASH-08). Proceed?`,
-      );
-      if (!proceed) return;
-    }
-
-    const values = {
-      business_date: businessDate,
-      opening_float: calc.opening_float,
-      cash_receipts: calc.cash_receipts,
-      accepted_rider_remittance: calc.accepted_rider_remittance,
-      account_collections: calc.account_collections,
-      deposits: calc.deposits,
-      cash_refunds: calc.cash_refunds,
-      drawer_expenses: calc.drawer_expenses,
-      expected_cash: calc.expected_cash,
-      actual_cash: calc.actual_cash,
-      variance: calc.variance,
-      closed_at: DateTimeUtil.nowISO(),
-    };
-    const record = existing
-      ? await window.wrsmsDB.update("Cash_Closings", existing.closing_id, values)
-      : await window.wrsmsDB.insert("Cash_Closings", values);
-
-    await window.wrsmsDB.logAudit(
-      "CLOSING_FINALIZED",
-      "Cash_Closings",
-      businessDate,
-      `Z-Reading daily cash closing finalized. Expected: ${Currency.formatPHP(calc.expected_cash)}, Counted: ${Currency.formatPHP(calc.actual_cash)}, Variance: ${Currency.formatPHP(calc.variance)}`,
-    );
-
-    this.showToast(
-      `Daily closing for ${businessDate} saved successfully!`,
-      "success",
-    );
+    const db = window.wrsmsDB;
+    const current = (await db.getAll("Cash_Closings")).find(row =>
+      closeId ? row.closing_id === Number(closeId) : row.business_date === businessDate);
+    if (!businessDate || (current && current.business_date !== businessDate)) throw new Error("Select the original business date.");
+    const reason = current ? window.prompt("Enter a reason to correct this finalized Z-reading.")?.trim() : "";
+    if (current && !reason) return;
+    const record = await db.transaction(async station => {
+      const previous = (await station.getAll("Cash_Closings")).find(row => row.business_date === businessDate);
+      if (JSON.stringify(previous) !== JSON.stringify(current)) throw new Error("The closing changed. Reopen the form.");
+      const values = { ...calc, business_date: businessDate, closed_at: DateTimeUtil.nowISO() };
+      const saved = current ? await station.update("Cash_Closings", current.closing_id, values) :
+        await station.insert("Cash_Closings", values);
+      await station.logAudit(current ? "CLOSING_UPDATED" : "CLOSING_FINALIZED", "Cash_Closings", businessDate,
+        reason || "Administrator finalized daily cash closing.", previous, saved);
+      return saved;
+    });
+    this.showToast("Daily closing saved successfully.", "success");
     this.closeModal("modal-closing");
     await this.renderCashView();
     this.printZReading(record.closing_id);
   }
 
-  deleteClosing(closingId) {
-    this.openConfirmation(
-      "Delete Daily Cash Closing Record",
-      "Are you sure you want to delete this Daily Cash Closing record? This action will be recorded in the system audit trail.",
-      true,
-      async (reason) => {
-        const closing = await window.wrsmsDB.getById(
-          "Cash_Closings",
-          closingId,
-        );
-        await window.wrsmsDB.delete("Cash_Closings", closingId);
-        await window.wrsmsDB.logAudit(
-          "CLOSING_DELETED",
-          "Cash_Closings",
-          closing ? closing.business_date : String(closingId),
-          `Daily closing record deleted. Reason: ${reason || "Admin deletion"}`,
-        );
-        this.showToast("Daily closing record deleted.", "info");
-        await this.renderCashView();
-      },
-    );
-  }
-
-  // Print Z-Reading Slip (FR-CASH-07)
   async printZReading(closingId) {
     const closing = await window.wrsmsDB.getById("Cash_Closings", closingId);
     if (!closing) return;
@@ -3193,7 +3249,13 @@ class WRSMSApp {
     const target = document.getElementById("report-render-target");
     target.innerHTML = `<div style="text-align: center; padding: 30px;">Generating ${reportType} report...</div>`;
 
-    if (reportType === "sales_summary") {
+    if (startDate && endDate && startDate > endDate) {
+      target.textContent = "The start date must be on or before the end date.";
+      return;
+    }
+    if (reportType === "receivables") {
+      await this.generateAccountReport(target, startDate, endDate);
+    } else if (reportType === "sales_summary") {
       await this.generateSalesSummaryReport(startDate, endDate);
     } else if (reportType === "product_sales") {
       await this.generateProductSalesReport(startDate, endDate);
@@ -3236,6 +3298,53 @@ class WRSMSApp {
         for (const value of values) row.insertCell().textContent = value ?? "—";
       }
     }
+  }
+
+  async generateAccountReport(target, startDate, endDate) {
+    const db = window.wrsmsDB;
+    const [customers, orders, ledger] = await Promise.all([
+      db.getAll("Customers"), db.getAll("Orders"), db.getAll("Customer_Account_Ledger"),
+    ]);
+    const orderNumbers = new Map(orders.map(order => [order.order_id, order.order_number]));
+    target.innerHTML = "<h2>Customer Receivables and Statements</h2><label>Customer <select></select></label><p></p><table class=\"data-table\"><thead></thead><tbody></tbody></table>";
+    target.querySelector("p").textContent = [startDate || "Beginning", endDate || "Present"].join(" to ") + " · Generated " + DateTimeUtil.todayDateStr();
+    const selector = target.querySelector("select");
+    selector.add(new Option("All customers", ""));
+    for (const customer of customers) selector.add(new Option(customer.full_name, customer.customer_id));
+    const names = new Map(customers.map(customer => [customer.customer_id, customer.full_name]));
+    const table = target.querySelector("table");
+    const header = table.tHead.insertRow();
+    for (const title of ["Customer", "Date", "Order", "Entry", "Charge", "Credit", "Balance", "Notes"]) {
+      const cell = document.createElement("th");
+      cell.textContent = title;
+      header.appendChild(cell);
+    }
+    const render = () => {
+      const body = table.tBodies[0];
+      body.replaceChildren();
+      const balances = new Map();
+      for (const entry of [...ledger].sort((a, b) => a.entry_date.localeCompare(b.entry_date) || a.entry_id - b.entry_id)) {
+        if (selector.value && entry.customer_id !== Number(selector.value)) continue;
+        const date = DateTimeUtil.toDateOnlyStr(entry.entry_date);
+        if (endDate && date > endDate) continue;
+        const balance = (balances.get(entry.customer_id) ?? 0) + entry.debit_amount - entry.credit_amount;
+        balances.set(entry.customer_id, balance);
+        if (startDate && date < startDate) continue;
+        const row = body.insertRow();
+        for (const value of [names.get(entry.customer_id), date, orderNumbers.get(entry.order_id), entry.entry_type,
+          Currency.formatPHP(entry.debit_amount), Currency.formatPHP(entry.credit_amount), Currency.formatPHP(balance), entry.notes]) {
+          row.insertCell().textContent = value ?? "—";
+        }
+      }
+      for (const [customerId, balance] of balances) {
+        const row = body.insertRow();
+        for (const value of [names.get(customerId), endDate || "Current", "", "Outstanding", "", "", Currency.formatPHP(balance), ""]) {
+          row.insertCell().textContent = value ?? "—";
+        }
+      }
+    };
+    selector.addEventListener("change", render);
+    render();
   }
 
   async generateCashClosingReport(startDate, endDate) {
@@ -3293,13 +3402,14 @@ class WRSMSApp {
       return true;
     });
 
+    const depositsByOrder = await this.depositTotalsByOrder();
     let totalCompleted = 0;
     let countWalkIn = 0;
     let countDelivery = 0;
 
     for (const o of filteredOrders) {
       if (o.order_status === "completed") {
-        totalCompleted += Number(o.total_amount) || 0;
+        totalCompleted += o.total_amount - (depositsByOrder.get(o.order_id) ?? 0);
         if (o.order_type === "Walk-In") countWalkIn++;
         else countDelivery++;
       }
@@ -3987,6 +4097,8 @@ class WRSMSApp {
       });
     });
 
+    document.getElementById("customer-search").addEventListener("input", () => this.renderCustomersTable());
+
     // POS Search & Category Filter
     document
       .getElementById("pos-search-input")
@@ -4114,6 +4226,17 @@ class WRSMSApp {
       this.calcChange();
     });
 
+    const accountInput = document.getElementById("pos-on-account");
+    const syncAccount = () => {
+      cashBtn.disabled = accountInput.checked;
+      if (!accountInput.checked) cashBtn.click();
+      codBtn.disabled = accountInput.checked || orderTypeSelect.value === "Walk-In";
+      document.getElementById("pos-cash-tender-group").style.display = accountInput.checked ? "none" : "block";
+      document.getElementById("pos-cod-notice").style.display = "none";
+      this.calcChange();
+    };
+    accountInput.addEventListener("change", syncAccount);
+    orderTypeSelect.addEventListener("change", () => { if (accountInput.checked) syncAccount(); });
     updateCodAvailability();
 
     // Cash Tendered Live Change Calculation
@@ -4177,6 +4300,7 @@ class WRSMSApp {
       document.getElementById("prod-name").value = "";
       document.getElementById("prod-unit").value = "";
       document.getElementById("prod-price").value = "";
+      document.getElementById("prod-deposit").value = "0";
       document.getElementById("prod-min-stock").value = "10";
       document.getElementById("prod-tracks-stock").value = "1";
       document.getElementById("prod-active").value = "1";
@@ -4193,6 +4317,7 @@ class WRSMSApp {
         document.getElementById("modal-customer-title").textContent =
           "Register Customer Profile";
         document.getElementById("cust-id").value = "";
+        document.getElementById("cust-credit-limit").value = "0";
         document.getElementById("cust-name").value = "";
         document.getElementById("cust-phone").value = "";
         document.getElementById("cust-address").value = "";
